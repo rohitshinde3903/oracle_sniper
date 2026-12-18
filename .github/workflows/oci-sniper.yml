@@ -1,19 +1,19 @@
+
 name: OCI A1 Sniper
 
-# Safe for public repos:
-#  - every account-specific value is a SECRET (secrets are masked in logs, vars are not)
-#  - no pull_request trigger, so forks can never get the secrets
-#  - the script redacts OCIDs / IPs / emails from everything it prints
+# Automatically hunts for Oracle Cloud A1 capacity.
+# Continues retrying until an instance is obtained or manually stopped.
+# Uses GitHub Actions secrets for all account-specific values.
 
 on:
   schedule:
-    # Every 15 min. GitHub cron is best-effort and can start a few minutes late.
+    # Backup trigger every 15 minutes.
     - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  actions: write # lets the job disable this workflow after success
+  actions: write
 
 concurrency:
   group: oci-sniper
@@ -23,36 +23,45 @@ jobs:
   snipe:
     runs-on: ubuntu-latest
     timeout-minutes: 35
+
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - name: Setup Python
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
 
-      - run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
       - name: Try to launch instance
         id: snipe
         env:
-          # --- secrets (account specific, never visible in logs) ---
+          # OCI credentials
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+
+          # OCI infrastructure
           OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           OCI_IMAGE_OCID: ${{ secrets.OCI_IMAGE_OCID }}
           OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+
+          # Email configuration
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-          # --- optional tuning (not secret, visible in logs) ---
+
+          # Optional configuration
           OCI_REGION: ${{ vars.OCI_REGION }}
           SHAPE: ${{ vars.SHAPE }}
           SHAPE_CONFIGS: ${{ vars.SHAPE_CONFIGS }}
@@ -60,10 +69,31 @@ jobs:
           DISPLAY_NAME: ${{ vars.DISPLAY_NAME }}
           RUN_MINUTES: ${{ vars.RUN_MINUTES }}
           RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
+
         run: python oracle_sniper.py
 
-      - name: Disable this workflow (instance obtained)
+      # Stop permanently after successful allocation.
+      - name: Disable workflow (instance obtained)
         if: steps.snipe.outputs.done == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow disable oci-sniper.yml --repo "${{ github.repository }}"
+        run: |
+          echo "Instance obtained or terminal condition reached."
+          gh workflow disable oci-sniper.yml \
+            --repo "${{ github.repository }}"
+
+      # Automatically start another hunt when no capacity is found.
+      - name: Automatically restart sniper
+        if: success() && steps.snipe.outputs.done != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "No instance obtained. Scheduling another hunt..."
+
+          sleep 10
+
+          gh workflow run oci-sniper.yml \
+            --ref "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}"
+
+          echo "Next hunt successfully dispatched."
